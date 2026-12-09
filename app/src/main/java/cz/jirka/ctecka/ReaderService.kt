@@ -61,6 +61,8 @@ class ReaderService : Service(), Speaker.Callbacks {
         private set
     var busy = false   // stahovani / import
         private set
+    var diag: String? = null   // rychlost vlastniho hlasu
+        private set
 
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
@@ -78,6 +80,7 @@ class ReaderService : Service(), Speaker.Callbacks {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         prefs = getSharedPreferences("ctecka", MODE_PRIVATE)
         rate = prefs.getFloat("rate", 1.0f)
         voiceMode = prefs.getString("voice", VOICE_SYSTEM) ?: VOICE_SYSTEM
@@ -122,6 +125,7 @@ class ReaderService : Service(), Speaker.Callbacks {
             override fun onDone() { if (gen == speakerGen) this@ReaderService.onDone() }
             override fun onError(msg: String) { if (gen == speakerGen) this@ReaderService.onError(msg) }
             override fun onStatus(msg: String?) { if (gen == speakerGen) this@ReaderService.onStatus(msg) }
+            override fun onDiag(msg: String?) { if (gen == speakerGen) this@ReaderService.onDiag(msg) }
         }
         val s = if (voiceMode == VOICE_POCKET) PocketSpeaker(this, cb) else SystemSpeaker(this, cb)
         speaker = s
@@ -133,6 +137,7 @@ class ReaderService : Service(), Speaker.Callbacks {
         val wasPlaying = playing
         pause()
         speaker?.release(); speaker = null
+        diag = null
         voiceMode = mode
         prefs.edit().putString("voice", mode).apply()
         publish()
@@ -227,6 +232,10 @@ class ReaderService : Service(), Speaker.Callbacks {
 
     override fun onStatus(msg: String?) {
         main.post { if (!busy) status(msg) }
+    }
+
+    override fun onDiag(msg: String?) {
+        main.post { diag = msg; listener?.onState() }
     }
 
     // ---------- nacteni knihy ----------

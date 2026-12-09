@@ -15,7 +15,11 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
-import java.util.concurrent.ArrayBlockingQueue
+import android.os.Process
+import android.os.SystemClock
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /** Kdo cte nahlas. Callbacky muzou prijit z libovolneho vlakna. */
@@ -25,6 +29,7 @@ interface Speaker {
         fun onDone()
         fun onError(msg: String)
         fun onStatus(msg: String?)
+        fun onDiag(msg: String?) {}
     }
 
     fun start(sentences: List<String>, from: Int, rate: Float)
@@ -133,15 +138,21 @@ class SystemSpeaker(ctx: Context, private val cb: Speaker.Callbacks) : Speaker, 
 // ======================================================================
 class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks) : Speaker {
 
-    private class Chunk(val index: Int, val pcm: FloatArray?)
+    /** kousek zvuku; first = prvni kousek vety (pak se posune zvyrazneni) */
+    private class Chunk(val index: Int, val first: Boolean, val pcm: FloatArray?)
 
     private var voice: PocketVoice? = null
     private val lock = Object()
     @Volatile private var generation = 0
     private var producer: Thread? = null
     private var player: Thread? = null
-    private var rate = 1f
+    @Volatile private var rate = 1f
     private val track: AudioTrack
+
+    // kolik zvuku je vygenerovano dopredu (vzorky) + statistika rychlosti
+    private val buffered = AtomicLong(0)
+    @Volatile private var genSec = 0.0
+    @Volatile private var audioSec = 0.0
 
     init {
         val min = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
@@ -180,27 +191,48 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
 
     /** po zmene vzorku hlasu */
     fun reloadVoice() {
+        stopAndWait(2000)
         synchronized(lock) { voice?.close(); voice = null }
     }
 
     override fun start(sentences: List<String>, from: Int, rate: Float) {
-        stop()
+        stopAndWait(400)
         this.rate = rate
         val g = ++generation
-        val queue = ArrayBlockingQueue<Chunk>(2)
-        val end = Chunk(-1, null)
+        val queue = LinkedBlockingQueue<Chunk>()
+        val end = Chunk(-1, false, null)
+        buffered.set(0)
 
         producer = thread(name = "hlas-generovani") {
             try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                 val v = ensureVoice()
+                var errors = 0
                 for (i in from until sentences.size) {
-                    if (g != generation) return@thread
-                    val pcm = v.synth(sentences[i]) { g != generation } ?: return@thread
-                    queue.put(Chunk(i, pcm))
+                    val parts = splitForVoice(sentences[i])
+                    for ((k, part) in parts.withIndex()) {
+                        // drzime max ~60 s dopredu, at zbytecne nepalime baterii
+                        while (g == generation && buffered.get() > 24000L * 60) Thread.sleep(200)
+                        if (g != generation) return@thread
+                        val t0 = SystemClock.elapsedRealtime()
+                        val pcm = try {
+                            v.synth(part) { g != generation }
+                        } catch (e: Throwable) {
+                            CrashLog.note(ctx, "Chyba při generování věty: \"$part\"", e)
+                            if (++errors >= 3) throw e
+                            FloatArray(0)
+                        } ?: return@thread
+                        if (pcm.isNotEmpty()) errors = 0
+                        genSec += (SystemClock.elapsedRealtime() - t0) / 1000.0
+                        audioSec += pcm.size / 24000.0
+                        buffered.addAndGet(pcm.size.toLong())
+                        queue.put(Chunk(i, k == 0, pcm))
+                    }
                 }
                 queue.put(end)
             } catch (_: InterruptedException) {
             } catch (e: Throwable) {
+                CrashLog.note(ctx, "Vlastní hlas selhal", e)
                 cb.onStatus(null)
                 if (g == generation) cb.onError("Vlastní hlas selhal: ${e.message ?: e.javaClass.simpleName}")
             }
@@ -208,35 +240,53 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
 
         player = thread(name = "hlas-prehravani") {
             try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 applyRate()
                 track.play()
                 var written = 0L
-                val pause = FloatArray(24000 / 4)
+                val pause = FloatArray(24000 / 5)
+                var lastDiag = 0L
                 while (g == generation) {
-                    val c = queue.take()
+                    val c = queue.poll(250, TimeUnit.MILLISECONDS)
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastDiag > 1000) { lastDiag = now; diag() }
+                    if (c == null) continue
                     if (c === end) {
                         // dohrat, co je v bufferu
                         while (g == generation && (track.playbackHeadPosition.toLong() and 0xffffffffL) < written) Thread.sleep(50)
                         if (g == generation) cb.onDone()
                         break
                     }
-                    cb.onSentence(c.index)
+                    if (c.first) cb.onSentence(c.index)
                     written += write(c.pcm!!, g)
+                    buffered.addAndGet(-c.pcm.size.toLong())
                     written += write(pause, g)
                 }
             } catch (_: InterruptedException) {
             } catch (e: Throwable) {
+                CrashLog.note(ctx, "Přehrávání selhalo", e)
                 if (g == generation) cb.onError("Přehrávání selhalo: ${e.message}")
             }
         }
     }
 
+    private fun diag() {
+        val speed = if (genSec > 0.5) audioSec / genSec else 0.0
+        val buf = buffered.get() / 24000.0
+        cb.onDiag(
+            if (speed > 0) "Generuje %.1f× rychleji, než čte · v zásobě %.0f s".format(speed, buf)
+            else "Připravuji hlas… v zásobě %.0f s".format(buf)
+        )
+    }
+
+    /** neblokujici zapis - vlakno se hned ukonci, kdyz se cteni zastavi */
     private fun write(a: FloatArray, g: Int): Long {
         var off = 0
         while (off < a.size && g == generation) {
             val n = minOf(4800, a.size - off)
-            val w = track.write(a, off, n, AudioTrack.WRITE_BLOCKING)
+            val w = track.write(a, off, n, AudioTrack.WRITE_NON_BLOCKING)
             if (w < 0) break
+            if (w == 0) Thread.sleep(10)
             off += w
         }
         return off.toLong()
@@ -249,12 +299,18 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         }
     }
 
-    override fun stop() {
+    /** zastavi a pocka, az vlakna opravdu skonci (jinak by se pralo staré a nové čtení) */
+    private fun stopAndWait(ms: Long) {
         generation++
-        producer?.interrupt(); player?.interrupt()
+        val p = producer; val pl = player
         producer = null; player = null
+        pl?.interrupt(); p?.interrupt()
         try { track.pause(); track.flush() } catch (_: Exception) {}
+        try { pl?.join(ms) } catch (_: InterruptedException) {}
+        try { p?.join(ms) } catch (_: InterruptedException) {}
     }
+
+    override fun stop() = stopAndWait(300)
 
     override fun setRate(rate: Float, sentences: List<String>, current: Int) {
         this.rate = rate
@@ -262,12 +318,32 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     }
 
     override fun release() {
-        stop()
+        // model se smi zavrit az po skonceni generovani, jinak aplikace spadne
+        stopAndWait(5000)
         try { track.release() } catch (_: Exception) {}
         synchronized(lock) { voice?.close(); voice = null }
     }
 
     companion object {
+        /** dlouhe vety rozdeli na kratsi kusy (rychlejsi start, mensi riziko zkomoleni) */
+        fun splitForVoice(text: String, max: Int = 180): List<String> {
+            if (text.length <= max) return listOf(text)
+            val out = ArrayList<String>()
+            var rest = text.trim()
+            while (rest.length > max) {
+                var cut = -1
+                for (sep in listOf("; ", ": ", ", ", " – ", " - ")) {
+                    val c = rest.lastIndexOf(sep, max)
+                    if (c > max / 3) { cut = c + 1; break }
+                }
+                if (cut < 0) cut = rest.lastIndexOf(' ', max).takeIf { it > max / 3 } ?: max
+                out += rest.substring(0, cut).trim()
+                rest = rest.substring(cut).trim()
+            }
+            if (rest.isNotEmpty()) out += rest
+            return out
+        }
+
         fun voiceSampleFile(ctx: Context) = File(ctx.filesDir, "vzorek_hlasu.f32")
 
         private fun readFloats(f: File): FloatArray {

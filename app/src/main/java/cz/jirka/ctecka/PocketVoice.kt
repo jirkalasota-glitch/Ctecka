@@ -42,7 +42,7 @@ class PocketVoice(private val dir: File) : AutoCloseable {
     private var voice: OnnxTensor? = null
 
     var temperature = 0.5f
-    var flowSteps = 4
+    var flowSteps = 2
 
     init {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)

@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
     private lateinit var tvPos: TextView
     private lateinit var tvRate: TextView
     private lateinit var tvLoading: TextView
+    private lateinit var tvDiag: TextView
     private lateinit var progress: ProgressBar
     private lateinit var seek: SeekBar
     private lateinit var btnPlay: Button
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         tvPos = findViewById(R.id.tvPos)
         tvRate = findViewById(R.id.tvRate)
         tvLoading = findViewById(R.id.tvLoading)
+        tvDiag = findViewById(R.id.tvDiag)
         progress = findViewById(R.id.progress)
         seek = findViewById(R.id.seek)
         btnPlay = findViewById(R.id.btnPlay)
@@ -101,6 +103,9 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         })
 
         if (Build.VERSION.SDK_INT >= 33) askNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+
+        CrashLog.install(this)
+        CrashLog.take(this)?.let { log -> showCrash(log) }
 
         handleIntent(intent)
         bindService(Intent(this, ReaderService::class.java), conn, Context.BIND_AUTO_CREATE)
@@ -161,6 +166,25 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
             .show()
     }
 
+    private fun showCrash(log: String) {
+        val tv = TextView(this).apply {
+            text = log
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(40, 20, 40, 20)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Minule se něco pokazilo")
+            .setView(android.widget.ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Kopírovat") { _, _ ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("chyba", log))
+                Toast.makeText(this, "Zkopírováno – vlož to Claudovi", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("Zavřít", null)
+            .show()
+    }
+
     private fun askDownload() {
         android.app.AlertDialog.Builder(this)
             .setTitle("Stáhnout hlasový model?")
@@ -174,6 +198,9 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         val s = svc ?: return
         val b = s.book
         tvRate.text = String.format("%.1f×", s.rate)
+        val d = if (s.voiceMode == ReaderService.VOICE_POCKET && s.playing) s.diag else null
+        tvDiag.text = d ?: ""
+        tvDiag.visibility = if (d != null) View.VISIBLE else View.GONE
         findViewById<Button>(R.id.btnVoice).text =
             if (s.voiceMode == ReaderService.VOICE_POCKET) "Hlas: vlastní" else "Hlas: telefon"
         btnPlay.text = if (s.playing) "⏸" else "▶"
