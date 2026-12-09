@@ -75,6 +75,8 @@ class ReaderService : Service(), Speaker.Callbacks {
     private var wake: PowerManager.WakeLock? = null
     private var noisyRegistered = false
     private var speakerGen = 0
+    // pozice, od ktere ma hlas pripravenou zasobu (pauza nebo priprava po posunu)
+    private var preparedAt = -1
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -136,8 +138,8 @@ class ReaderService : Service(), Speaker.Callbacks {
         if (mode == voiceMode) return
         val wasPlaying = playing
         pause()
+        dropPrepared()
         speaker?.release(); speaker = null
-        diag = null
         voiceMode = mode
         prefs.edit().putString("voice", mode).apply()
         publish()
@@ -241,6 +243,7 @@ class ReaderService : Service(), Speaker.Callbacks {
     // ---------- nacteni knihy ----------
     fun load(uri: Uri) {
         pause()
+        dropPrepared()
         status("Načítám knihu…")
         thread {
             try {
@@ -284,7 +287,9 @@ class ReaderService : Service(), Speaker.Callbacks {
         goForeground()
         acquireWake()
         registerNoisy()
-        currentSpeaker().start(b.sentences, index, rate)
+        val sp = currentSpeaker()
+        if (!(preparedAt == index && sp.resume(rate))) sp.start(b.sentences, index, rate)
+        preparedAt = -1
         publish()
     }
 
@@ -293,9 +298,17 @@ class ReaderService : Service(), Speaker.Callbacks {
             publish(); return
         }
         playing = false
-        speaker?.stop()
+        val sp = speaker
+        if (sp != null && sp.pause()) {
+            // vlastni hlas generuje dal do zasoby; chvili drzime procesor vzhuru
+            preparedAt = index
+            wake?.acquire(3 * 60 * 1000L)
+        } else {
+            sp?.stop()
+            preparedAt = -1
+            releaseWake()
+        }
         savePos()
-        releaseWake()
         unregisterNoisy()
         abandonFocus()
         publish()
@@ -307,6 +320,11 @@ class ReaderService : Service(), Speaker.Callbacks {
         index = i.coerceIn(0, b.sentences.size - 1)
         savePos()
         if (playing) currentSpeaker().start(b.sentences, index, rate)
+        else if (preparedAt >= 0) {
+            // v pauze se zacne pripravovat od nove pozice
+            currentSpeaker().prepare(b.sentences, index, rate)
+            preparedAt = index
+        }
         publish()
     }
 
@@ -316,6 +334,13 @@ class ReaderService : Service(), Speaker.Callbacks {
         val b = book
         if (b != null) speaker?.setRate(rate, b.sentences, index)
         publish()
+    }
+
+    private fun dropPrepared() {
+        if (preparedAt >= 0) speaker?.stop()
+        preparedAt = -1
+        diag = null
+        releaseWake()
     }
 
     private fun savePos() {
@@ -432,6 +457,7 @@ class ReaderService : Service(), Speaker.Callbacks {
     /** zavreni notifikace = konec cteni */
     fun stopAll() {
         pause()
+        dropPrepared()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(1)
     }

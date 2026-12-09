@@ -198,7 +198,7 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         val s = svc ?: return
         val b = s.book
         tvRate.text = String.format("%.1f×", s.rate)
-        val d = if (s.voiceMode == ReaderService.VOICE_POCKET && s.playing) s.diag else null
+        val d = if (s.voiceMode == ReaderService.VOICE_POCKET) s.diag else null
         tvDiag.text = d ?: ""
         tvDiag.visibility = if (d != null) View.VISIBLE else View.GONE
         findViewById<Button>(R.id.btnVoice).text =

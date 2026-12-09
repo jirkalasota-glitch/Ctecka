@@ -34,6 +34,15 @@ interface Speaker {
 
     fun start(sentences: List<String>, from: Int, rate: Float)
     fun stop()
+
+    /** pauza se zachovanim zasoby; false = hlas to neumi (pak se vola stop) */
+    fun pause(): Boolean = false
+
+    /** pokracovani po pause(); false = neni co obnovit (pak se vola start) */
+    fun resume(rate: Float): Boolean = false
+
+    /** zacne generovat od vety [from], ale nehraje (priprava zasoby) */
+    fun prepare(sentences: List<String>, from: Int, rate: Float) {}
     fun setRate(rate: Float, sentences: List<String>, current: Int)
     fun release()
 }
@@ -147,6 +156,7 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     private var producer: Thread? = null
     private var player: Thread? = null
     @Volatile private var rate = 1f
+    @Volatile private var paused = false
     private val track: AudioTrack
 
     // kolik zvuku je vygenerovano dopredu (vzorky) + statistika rychlosti
@@ -195,8 +205,31 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         synchronized(lock) { voice?.close(); voice = null }
     }
 
-    override fun start(sentences: List<String>, from: Int, rate: Float) {
+    override fun start(sentences: List<String>, from: Int, rate: Float) = begin(sentences, from, rate, false)
+
+    override fun prepare(sentences: List<String>, from: Int, rate: Float) = begin(sentences, from, rate, true)
+
+    override fun pause(): Boolean {
+        val pl = player ?: return false
+        if (!pl.isAlive) return false
+        paused = true
+        try { track.pause() } catch (_: Exception) {}
+        return true
+    }
+
+    override fun resume(rate: Float): Boolean {
+        val pl = player ?: return false
+        if (!pl.isAlive || !paused) return false
+        this.rate = rate
+        applyRate()
+        paused = false
+        try { track.play() } catch (_: Exception) {}
+        return true
+    }
+
+    private fun begin(sentences: List<String>, from: Int, rate: Float, startPaused: Boolean) {
         stopAndWait(400)
+        paused = startPaused
         this.rate = rate
         val g = ++generation
         val queue = LinkedBlockingQueue<Chunk>()
@@ -242,14 +275,15 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 applyRate()
-                track.play()
+                if (!paused) track.play()
                 var written = 0L
                 val pause = FloatArray(24000 / 5)
                 var lastDiag = 0L
                 while (g == generation) {
-                    val c = queue.poll(250, TimeUnit.MILLISECONDS)
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastDiag > 1000) { lastDiag = now; diag() }
+                    if (paused) { Thread.sleep(100); continue }   // pauza: generuje se dal, nehraje se
+                    val c = queue.poll(250, TimeUnit.MILLISECONDS)
                     if (c == null) continue
                     if (c === end) {
                         // dohrat, co je v bufferu
@@ -273,9 +307,14 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     private fun diag() {
         val speed = if (genSec > 0.5) audioSec / genSec else 0.0
         val buf = buffered.get() / 24000.0
+        val full = buffered.get() > 24000L * 60
         cb.onDiag(
-            if (speed > 0) "Generuje %.1f× rychleji, než čte · v zásobě %.0f s".format(speed, buf)
-            else "Připravuji hlas… v zásobě %.0f s".format(buf)
+            when {
+                paused && full -> "Pauza · zásoba plná (%.0f s)".format(buf)
+                paused -> "Pauza · připravuji dopředu: %.0f s".format(buf)
+                speed > 0 -> "Generuje %.1f× rychleji, než čte · v zásobě %.0f s".format(speed, buf)
+                else -> "Připravuji hlas… v zásobě %.0f s".format(buf)
+            }
         )
     }
 
@@ -284,6 +323,7 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         var off = 0
         while (off < a.size && g == generation) {
             val n = minOf(4800, a.size - off)
+            if (paused) { Thread.sleep(50); continue }
             val w = track.write(a, off, n, AudioTrack.WRITE_NON_BLOCKING)
             if (w < 0) break
             if (w == 0) Thread.sleep(10)
@@ -302,6 +342,7 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     /** zastavi a pocka, az vlakna opravdu skonci (jinak by se pralo staré a nové čtení) */
     private fun stopAndWait(ms: Long) {
         generation++
+        paused = false
         val p = producer; val pl = player
         producer = null; player = null
         pl?.interrupt(); p?.interrupt()
