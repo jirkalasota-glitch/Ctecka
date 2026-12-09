@@ -12,9 +12,9 @@ git submodule update --init --recursive -q
 git -C third_party/pocket-tts checkout -q 15a6c1817b360f9b37691aef9734435a85610c68
 # --config nesmi kolidovat s vychozim --language
 sed -i 's/parser.add_argument("--language", type=str, default=DEFAULT_LANGUAGE,/parser.add_argument("--language", type=str, default=None,/' scripts/export_mimi_and_conditioner.py scripts/export_flow_lm.py
-# mensi KV cache = 2x rychlejsi beh v mobilu (vety jsou kratke)
-sed -i 's/    STATIC_SEQ_LEN = 4096/    STATIC_SEQ_LEN = 1024/' scripts/export_flow_lm.py
-grep -q "STATIC_SEQ_LEN = 1024" scripts/export_flow_lm.py
+# mala KV cache = rychlejsi a usporny beh v mobilu (aplikace posila kratke kusy textu, hlas max 10 s)
+sed -i 's/    STATIC_SEQ_LEN = 4096/    STATIC_SEQ_LEN = 512/' scripts/export_flow_lm.py
+grep -q "STATIC_SEQ_LEN = 512" scripts/export_flow_lm.py
 export PYTHONPATH=.:third_party/pocket-tts
 python -m scripts.export_mimi_and_conditioner --output_dir "$WORK/raw" --config "$HERE/czech.yaml" 2>&1 | grep -vE "matches within|Warning" | tail -40
 chmod -R u+w "$WORK/raw"   # tokenizer z HF cache je jen pro cteni

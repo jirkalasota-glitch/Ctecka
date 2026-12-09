@@ -40,6 +40,9 @@ class PocketVoice(private val dir: File) : AutoCloseable {
     private val emptyTxt: OnnxTensor
     private val lmInit: Map<String, OnnxTensor>
     private var voice: OnnxTensor? = null
+    private var voiceLen = 0
+    /** delka KV cache modelu (pocet pozic pro hlas + text + generovane snimky) */
+    private val cacheLen: Int
 
     var temperature = 0.5f
     var flowSteps = 2
@@ -78,6 +81,7 @@ class PocketVoice(private val dir: File) : AutoCloseable {
         val sc = JSONObject(File(dir, "token_scores.json").readText(Charsets.UTF_8))
         sc.keys().forEach { k -> score[k] = sc.getDouble(k).toFloat() }
 
+        cacheLen = lmStates.firstOrNull { it.shape.size == 5 }?.shape?.get(2)?.toInt() ?: 512
         emptySeq = floatTensor(FloatArray(0), longArrayOf(1, 0, 32))
         emptyTxt = floatTensor(FloatArray(0), longArrayOf(1, 0, 1024))
         lmInit = lmStates.associate { it.name to makeState(it) }
@@ -114,7 +118,7 @@ class PocketVoice(private val dir: File) : AutoCloseable {
     // ---------- hlas ----------
     /** audio = mono 24 kHz, idealne 10-15 s ciste reci */
     fun setVoice(audio24k: FloatArray) {
-        val a = if (audio24k.size > 24000 * 15) audio24k.copyOf(24000 * 15) else audio24k
+        val a = if (audio24k.size > 24000 * 10) audio24k.copyOf(24000 * 10) else audio24k
         val t = floatTensor(a, longArrayOf(1, 1, a.size.toLong()))
         val r = enc.run(mapOf("audio" to t))
         val out = r.get(0) as OnnxTensor
@@ -123,6 +127,7 @@ class PocketVoice(private val dir: File) : AutoCloseable {
         r.close(); t.close()
         voice?.close()
         voice = floatTensor(data, shape)
+        voiceLen = shape[1].toInt()
     }
 
     val hasVoice get() = voice != null
@@ -202,7 +207,10 @@ class PocketVoice(private val dir: File) : AutoCloseable {
             st.step(emptySeq, temb)
             tr.close(); idT.close()
 
-            val maxFrames = minOf(500, 40 + t.length * 2)
+            // nepretect KV cache: hlas + text + snimky se musi vejit
+            val budget = cacheLen - voiceLen - ids.size - 4
+            val maxFrames = minOf(500, 40 + t.length * 2, budget)
+            if (maxFrames < 20) throw IllegalStateException("Věta je moc dlouhá")
             var cur = FloatArray(32) { Float.NaN }
             var eosStep = -1
             val std = sqrt(temperature)
@@ -283,9 +291,11 @@ class PocketVoice(private val dir: File) : AutoCloseable {
     }
 
     companion object {
-        const val TAG = "hlas-cs-1"
+        const val TAG = "hlas-cs-2"
+        const val OLD_TAG = "hlas-cs-1"
         const val BASE_URL = "https://github.com/jirkalasota-glitch/Ctecka/releases/download/$TAG/"
         fun modelDir(filesDir: File) = File(filesDir, TAG)
         fun isDownloaded(filesDir: File) = File(modelDir(filesDir), ".hotovo").exists()
+        fun hasOldModel(filesDir: File) = File(File(filesDir, OLD_TAG), ".hotovo").exists()
     }
 }

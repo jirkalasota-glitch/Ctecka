@@ -86,7 +86,7 @@ class ReaderService : Service(), Speaker.Callbacks {
         prefs = getSharedPreferences("ctecka", MODE_PRIVATE)
         rate = prefs.getFloat("rate", 1.0f)
         voiceMode = prefs.getString("voice", VOICE_SYSTEM) ?: VOICE_SYSTEM
-        if (voiceMode == VOICE_POCKET && !pocketReady()) voiceMode = VOICE_SYSTEM
+        // pri aktualizaci modelu zustava vybrany vlastni hlas (aplikace vyzve ke stazeni)
         audio = getSystemService(AUDIO_SERVICE) as AudioManager
         createChannel()
 
@@ -275,7 +275,10 @@ class ReaderService : Service(), Speaker.Callbacks {
         val b = book ?: return
         if (playing) return
         if (voiceMode == VOICE_POCKET && !pocketReady()) {
-            listener?.onError("Vlastní hlas není připravený – otevři nabídku Hlas.")
+            listener?.onError(
+                if (PocketVoice.hasOldModel(filesDir)) "Nová verze vlastního hlasu (šetří baterii): Hlas → Aktualizovat hlas."
+                else "Vlastní hlas není připravený – otevři nabídku Hlas."
+            )
             return
         }
         if (!requestFocus()) return

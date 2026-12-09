@@ -367,7 +367,7 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
 
     companion object {
         /** dlouhe vety rozdeli na kratsi kusy (rychlejsi start, mensi riziko zkomoleni) */
-        fun splitForVoice(text: String, max: Int = 180): List<String> {
+        fun splitForVoice(text: String, max: Int = 150): List<String> {
             if (text.length <= max) return listOf(text)
             val out = ArrayList<String>()
             var rest = text.trim()
@@ -486,9 +486,17 @@ object ModelDownloader {
         File(dir, "manifest.json").writeBytes(manifest)
         val files = org.json.JSONObject(String(manifest)).getJSONArray("files")
         val names = (0 until files.length()).map { files.getString(it) }
+        val old = File(ctx.filesDir, PocketVoice.OLD_TAG)
+        val changed = setOf("lm_main.int8.onnx", "manifest.json")
         names.forEachIndexed { k, name ->
             val dst = File(dir, name)
             val tmp = File(dir, "$name.part")
+            val reuse = File(old, name)
+            if (name !in changed && reuse.exists() && File(old, ".hotovo").exists()) {
+                progress("Přebírám ze staré verze: ${k + 1}/${names.size}")
+                reuse.copyTo(dst, overwrite = true)
+                return@forEachIndexed
+            }
             val conn = java.net.URL(PocketVoice.BASE_URL + name).openConnection() as java.net.HttpURLConnection
             conn.instanceFollowRedirects = true
             conn.connectTimeout = 20000; conn.readTimeout = 60000
@@ -517,6 +525,7 @@ object ModelDownloader {
             dst.delete(); tmp.renameTo(dst)
         }
         File(dir, ".hotovo").writeText("ok")
+        old.deleteRecursively()
     }
 
     private fun fetch(url: String): ByteArray {

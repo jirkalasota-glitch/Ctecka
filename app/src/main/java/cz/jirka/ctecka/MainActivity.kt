@@ -132,13 +132,22 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
     private fun voiceMenu() {
         val s = svc ?: return
         val pocket = s.voiceMode == ReaderService.VOICE_POCKET
-        val model = if (s.pocketModelReady()) "stažený" else "nestažený (165 MB)"
+        val oldModel = PocketVoice.hasOldModel(filesDir) && !s.pocketModelReady()
+        val model = when {
+            s.pocketModelReady() -> "stažený"
+            oldModel -> "potřebuje aktualizaci"
+            else -> "nestažený (165 MB)"
+        }
         val sample = if (s.pocketSampleReady()) "vzorek nahraný" else "chybí vzorek"
         val items = arrayOf(
             (if (!pocket) "✓ " else "") + "Hlas telefonu",
             (if (pocket) "✓ " else "") + "Vlastní hlas – $model, $sample",
             "Vybrat vzorek hlasu (10–15 s nahrávky)…",
-            if (s.pocketModelReady()) "Stáhnout hlasový model znovu" else "Stáhnout hlasový model (165 MB)",
+            when {
+                s.pocketModelReady() -> "Stáhnout hlasový model znovu"
+                oldModel -> "Aktualizovat hlas – úspornější (76 MB)"
+                else -> "Stáhnout hlasový model (165 MB)"
+            },
             "Nastavení hlasu telefonu",
         )
         android.app.AlertDialog.Builder(this)
@@ -188,7 +197,10 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
     private fun askDownload() {
         android.app.AlertDialog.Builder(this)
             .setTitle("Stáhnout hlasový model?")
-            .setMessage("Model má asi 165 MB a stáhne se jen jednou. Doporučuju Wi-Fi.")
+            .setMessage(
+                if (PocketVoice.hasOldModel(filesDir)) "Nová verze hlasu bere méně baterie. Stáhne se asi 76 MB, zbytek se převezme."
+                else "Model má asi 165 MB a stáhne se jen jednou. Doporučuju Wi-Fi."
+            )
             .setPositiveButton("Stáhnout") { _, _ -> svc?.downloadModel() }
             .setNegativeButton("Zrušit", null)
             .show()
