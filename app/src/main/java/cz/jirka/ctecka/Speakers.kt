@@ -17,9 +17,6 @@ import java.nio.ByteOrder
 import java.util.Locale
 import android.os.Process
 import android.os.SystemClock
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /** Kdo cte nahlas. Callbacky muzou prijit z libovolneho vlakna. */
@@ -30,6 +27,8 @@ interface Speaker {
         fun onError(msg: String)
         fun onStatus(msg: String?)
         fun onDiag(msg: String?) {}
+        /** priprava cele knihy: hotovo vet / celkem, bezi? */
+        fun onPrepare(done: Int, total: Int, running: Boolean) {}
     }
 
     fun start(sentences: List<String>, from: Int, rate: Float)
@@ -43,6 +42,12 @@ interface Speaker {
 
     /** zacne generovat od vety [from], ale nehraje (priprava zasoby) */
     fun prepare(sentences: List<String>, from: Int, rate: Float) {}
+
+    /** kniha, ke ktere patri ulozene audio */
+    fun setBook(id: String) {}
+
+    /** pripravit celou knihu predem (jen vlastni hlas) */
+    fun prepareWholeBook(sentences: List<String>, from: Int, on: Boolean) {}
     fun setRate(rate: Float, sentences: List<String>, current: Int)
     fun release()
 }
@@ -147,22 +152,33 @@ class SystemSpeaker(ctx: Context, private val cb: Speaker.Callbacks) : Speaker, 
 // ======================================================================
 class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks) : Speaker {
 
-    /** kousek zvuku; first = prvni kousek vety (pak se posune zvyrazneni) */
-    private class Chunk(val index: Int, val first: Boolean, val pcm: FloatArray?)
-
     private var voice: PocketVoice? = null
+    private var voiceKey: String? = null
     private val lock = Object()
-    @Volatile private var generation = 0
-    private var producer: Thread? = null
-    private var player: Thread? = null
-    @Volatile private var rate = 1f
-    @Volatile private var paused = false
     private val track: AudioTrack
+    @Volatile private var rate = 1f
 
-    // kolik zvuku je vygenerovano dopredu (vzorky) + statistika rychlosti
-    private val buffered = AtomicLong(0)
+    // --- co se cte ---
+    @Volatile private var sentences: List<String> = emptyList()
+    @Volatile private var cache: AudioCache? = null
+    @Volatile private var bookId: String? = null
+    /** kde je prehravani (i v pauze) - od tud generator pripravuje dopredu */
+    @Volatile private var playIndex = 0
+    @Volatile private var wholeBook = false
+
+    // --- generator (jedno vlakno po celou dobu) ---
+    private var generator: Thread? = null
+    @Volatile private var genAlive = false
+    @Volatile private var genEpoch = 0          // zmena = zrusit rozdelanou vetu
+    private val genSignal = Object()
     @Volatile private var genSec = 0.0
     @Volatile private var audioSec = 0.0
+    @Volatile private var lastError: String? = null
+
+    // --- prehravac ---
+    @Volatile private var playGen = 0
+    @Volatile private var paused = false
+    private var player: Thread? = null
 
     init {
         val min = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
@@ -180,13 +196,14 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
             .build()
     }
 
-    /** nacte model a vzorek hlasu (pomale, vola se z vlakna) */
+    // ================= hlas + ulozene audio =================
+
+    /** nacte model a vzorek hlasu (pomale, vola se z vlakna generatoru) */
     private fun ensureVoice(): PocketVoice {
         synchronized(lock) {
             voice?.let { return it }
             cb.onStatus("Připravuji hlas…")
-            val dir = PocketVoice.modelDir(ctx.filesDir)
-            val v = PocketVoice(dir)
+            val v = PocketVoice(PocketVoice.modelDir(ctx.filesDir))
             val sample = voiceSampleFile(ctx)
             if (!sample.exists()) {
                 v.close()
@@ -199,21 +216,292 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         }
     }
 
-    /** po zmene vzorku hlasu */
-    fun reloadVoice() {
-        stopAndWait(2000)
-        synchronized(lock) { voice?.close(); voice = null }
+    private fun currentVoiceKey(): String {
+        voiceKey?.let { return it }
+        val f = voiceSampleFile(ctx)
+        val md = java.security.MessageDigest.getInstance("SHA-1")
+        if (f.exists()) md.update(f.readBytes())
+        md.update((PocketVoice.TAG + "|t0.5|s2").toByteArray())
+        val k = md.digest().joinToString("") { "%02x".format(it) }.take(12)
+        voiceKey = k
+        return k
     }
 
-    override fun start(sentences: List<String>, from: Int, rate: Float) = begin(sentences, from, rate, false)
+    private fun ensureCache(): AudioCache? {
+        val id = bookId ?: return null
+        val c = cache
+        if (c != null && c.bookId == id) return c
+        val n = AudioCache(AudioCache.root(ctx.filesDir), id, currentVoiceKey())
+        cache = n
+        return n
+    }
 
-    override fun prepare(sentences: List<String>, from: Int, rate: Float) = begin(sentences, from, rate, true)
+    override fun setBook(id: String) {
+        if (id == bookId) return
+        bookId = id
+        cache = null
+        wholeBook = false
+        kick(cancel = true)
+    }
+
+    /** po zmene vzorku hlasu (stare audio patri ke staremu hlasu) */
+    fun reloadVoice() {
+        stopPlayer(2000)
+        stopGenerator(5000)
+        synchronized(lock) { voice?.close(); voice = null }
+        voiceKey = null
+        cache = null
+    }
+
+    // ================= generator =================
+
+    private fun kick(cancel: Boolean) {
+        if (cancel) genEpoch++
+        synchronized(genSignal) { (genSignal as Object).notifyAll() }
+    }
+
+    private fun ensureGenerator() {
+        if (generator?.isAlive == true) { kick(false); return }
+        genAlive = true
+        generator = thread(name = "hlas-generator") { genLoop() }
+    }
+
+    private fun stopGenerator(ms: Long) {
+        genAlive = false
+        genEpoch++
+        kick(false)
+        try { generator?.join(ms) } catch (_: InterruptedException) {}
+        generator = null
+    }
+
+    /** odhad, kolik sekund je pripraveno od mista prehravani */
+    private fun readyAhead(c: AudioCache): Double {
+        var sec = 0.0
+        var i = playIndex
+        while (i < sentences.size && c.has(i) && sec < 600) { sec += c.seconds(i); i++ }
+        return sec
+    }
+
+    private fun genLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            var errorsInRow = 0
+            var lastProgress = 0L
+            while (genAlive) {
+                val c = ensureCache()
+                val s = sentences
+                if (c == null || s.isEmpty()) { waitSignal(1000); continue }
+
+                // dalsi chybejici veta od mista prehravani
+                var i = playIndex
+                while (i < s.size && c.has(i)) i++
+                if (i >= s.size) {
+                    if (wholeBook) {
+                        // od mista prehravani je hotovo - zkontrolovat i zacatek knihy
+                        var j = 0
+                        while (j < s.size && c.has(j)) j++
+                        if (j < s.size) i = j
+                    }
+                    if (i >= s.size) {
+                        if (wholeBook) { wholeBook = false; cb.onPrepare(s.size, s.size, false) }
+                        waitSignal(5000); continue
+                    }
+                }
+                // bez pripravy cele knihy staci ~60 s dopredu
+                if (!wholeBook && i >= playIndex && readyAhead(c) > 60) { waitSignal(1000); continue }
+                if (wholeBook && !batteryOk()) {
+                    wholeBook = false
+                    cb.onPrepare(c.countDone(s.size), s.size, false)
+                    cb.onError("Příprava knihy zastavena – baterie je pod 15 %. Připoj nabíječku a spusť ji znovu.")
+                    continue
+                }
+
+                val v = ensureVoice()
+                val epoch = genEpoch
+                val t0 = SystemClock.elapsedRealtime()
+                val pcm = try {
+                    synthChecked(v, s[i]) { epoch != genEpoch || !genAlive }
+                } catch (e: Throwable) {
+                    CrashLog.note(ctx, "Chyba při generování věty: \"${s[i]}\"", e)
+                    if (++errorsInRow >= 3) throw e
+                    FloatArray(24000 / 5) // vetu preskocit (kratke ticho)
+                } ?: continue  // zruseno (posun / jina kniha)
+                errorsInRow = 0
+                // veta + kratka pauza za ni
+                val withPause = pcm.copyOf(pcm.size + 24000 / 5)
+                if (epoch != genEpoch || c !== cache) continue
+                c.put(i, withPause)
+                genSec += (SystemClock.elapsedRealtime() - t0) / 1000.0
+                audioSec += pcm.size / 24000.0
+                val now = SystemClock.elapsedRealtime()
+                if (wholeBook && now - lastProgress > 3000) {
+                    lastProgress = now
+                    cb.onPrepare(c.countDone(s.size), s.size, true)
+                }
+            }
+        } catch (_: InterruptedException) {
+        } catch (e: Throwable) {
+            CrashLog.note(ctx, "Vlastní hlas selhal", e)
+            lastError = e.message
+            cb.onStatus(null)
+            wholeBook = false
+            cb.onError("Vlastní hlas selhal: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Vygeneruje vetu (po kusech do 150 znaku). Kdyz je vysledek podezrele kratky
+     * (vynechana slova) nebo dlouhy (blabol), zkusi to znovu - az 2x.
+     */
+    private fun synthChecked(v: PocketVoice, text: String, cancelled: () -> Boolean): FloatArray? {
+        val parts = ArrayList<FloatArray>()
+        for (part in splitForVoice(text)) {
+            val letters = part.count { it.isLetterOrDigit() }
+            var best: FloatArray? = null
+            var bestErr = Double.MAX_VALUE
+            for (attempt in 0..2) {
+                val a = v.synth(part, cancelled) ?: return null
+                val sec = a.size / 24000.0
+                // bezna rec: cca 9-16 pismen za sekundu
+                val rate = if (sec > 0.05) letters / sec else 999.0
+                val err = when {
+                    letters < 4 -> 0.0
+                    rate > 19 -> rate / 19 - 1      // moc kratke = neco chybi
+                    rate < 6 -> 6 / rate - 1        // moc dlouhe = blabol / ticho
+                    else -> 0.0
+                }
+                if (err < bestErr) { best = a; bestErr = err }
+                if (err == 0.0) break
+            }
+            parts += best!!
+        }
+        val n = parts.sumOf { it.size }
+        val out = FloatArray(n)
+        var p = 0
+        for (a in parts) { System.arraycopy(a, 0, out, p, a.size); p += a.size }
+        return out
+    }
+
+    private fun batteryOk(): Boolean {
+        val i = ctx.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            ?: return true
+        val level = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, 100)
+        val scale = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+        val plugged = i.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+        return plugged || level * 100 / maxOf(scale, 1) >= 15
+    }
+
+    private fun waitSignal(ms: Long) {
+        synchronized(genSignal) { (genSignal as Object).wait(ms) }
+    }
+
+    override fun prepareWholeBook(sentences: List<String>, from: Int, on: Boolean) {
+        this.sentences = sentences
+        if (player?.isAlive != true) playIndex = from
+        wholeBook = on
+        if (on) {
+            ensureGenerator()
+            val c = ensureCache()
+            cb.onPrepare(c?.countDone(sentences.size) ?: 0, sentences.size, true)
+        } else {
+            val c = cache
+            cb.onPrepare(c?.countDone(sentences.size) ?: 0, sentences.size, false)
+            kick(false)
+        }
+    }
+
+    val preparingWholeBook get() = wholeBook
+
+    // ================= prehravac =================
+
+    override fun start(sentences: List<String>, from: Int, rate: Float) {
+        stopPlayer(400)
+        this.sentences = sentences
+        this.rate = rate
+        playIndex = from
+        paused = false
+        kick(cancel = true)
+        ensureGenerator()
+        val g = ++playGen
+
+        player = thread(name = "hlas-prehravani") {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                applyRate()
+                track.play()
+                var written = 0L
+                var i = from
+                var lastDiag = 0L
+                while (g == playGen && i < sentences.size) {
+                    val c = ensureCache() ?: break
+                    // cekani na vygenerovani vety
+                    while (g == playGen && !c.has(i)) {
+                        diag(c, waiting = true)
+                        Thread.sleep(150)
+                    }
+                    if (g != playGen) break
+                    val pcm = try { c.get(i) } catch (e: Throwable) {
+                        CrashLog.note(ctx, "Poškozený zvukový soubor věty $i", e)
+                        FloatArray(0)
+                    }
+                    playIndex = i
+                    cb.onSentence(i)
+                    kick(false) // generator muze pokracovat dal
+                    var off = 0
+                    while (off < pcm.size && g == playGen) {
+                        if (paused) { Thread.sleep(50); continue }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastDiag > 1000) { lastDiag = now; diag(c, false) }
+                        val n = minOf(4800, pcm.size - off)
+                        val w = track.write(pcm, off, n, AudioTrack.WRITE_NON_BLOCKING)
+                        if (w < 0) break
+                        if (w == 0) Thread.sleep(10)
+                        off += w
+                    }
+                    written += off
+                    i++
+                }
+                if (g == playGen && i >= sentences.size) {
+                    while (g == playGen && (track.playbackHeadPosition.toLong() and 0xffffffffL) < written) Thread.sleep(50)
+                    if (g == playGen) cb.onDone()
+                }
+            } catch (_: InterruptedException) {
+            } catch (e: Throwable) {
+                CrashLog.note(ctx, "Přehrávání selhalo", e)
+                if (g == playGen) cb.onError("Přehrávání selhalo: ${e.message}")
+            }
+        }
+    }
+
+    private fun diag(c: AudioCache, waiting: Boolean) {
+        val speed = if (genSec > 0.5) audioSec / genSec else 0.0
+        val ahead = readyAhead(c)
+        val sp = if (speed > 0) " · generuje %.1f×".format(speed) else ""
+        cb.onDiag(
+            when {
+                waiting -> "Připravuji hlas…$sp"
+                paused -> "Pauza · připraveno dopředu %.0f s$sp".format(ahead)
+                ahead >= 600 -> "Připraveno dopředu přes 10 min$sp"
+                else -> "Připraveno dopředu %.0f s$sp".format(ahead)
+            }
+        )
+    }
+
+    override fun prepare(sentences: List<String>, from: Int, rate: Float) {
+        // pauza + posun: prehravac zastavit, generator pripravuje od nove pozice
+        stopPlayer(400)
+        this.sentences = sentences
+        playIndex = from
+        kick(cancel = true)
+        ensureGenerator()
+    }
 
     override fun pause(): Boolean {
         val pl = player ?: return false
         if (!pl.isAlive) return false
         paused = true
         try { track.pause() } catch (_: Exception) {}
+        cache?.let { diag(it, false) }
         return true
     }
 
@@ -227,111 +515,6 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         return true
     }
 
-    private fun begin(sentences: List<String>, from: Int, rate: Float, startPaused: Boolean) {
-        stopAndWait(400)
-        paused = startPaused
-        this.rate = rate
-        val g = ++generation
-        val queue = LinkedBlockingQueue<Chunk>()
-        val end = Chunk(-1, false, null)
-        buffered.set(0)
-
-        producer = thread(name = "hlas-generovani") {
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                val v = ensureVoice()
-                var errors = 0
-                for (i in from until sentences.size) {
-                    val parts = splitForVoice(sentences[i])
-                    for ((k, part) in parts.withIndex()) {
-                        // drzime max ~60 s dopredu, at zbytecne nepalime baterii
-                        while (g == generation && buffered.get() > 24000L * 60) Thread.sleep(200)
-                        if (g != generation) return@thread
-                        val t0 = SystemClock.elapsedRealtime()
-                        val pcm = try {
-                            v.synth(part) { g != generation }
-                        } catch (e: Throwable) {
-                            CrashLog.note(ctx, "Chyba při generování věty: \"$part\"", e)
-                            if (++errors >= 3) throw e
-                            FloatArray(0)
-                        } ?: return@thread
-                        if (pcm.isNotEmpty()) errors = 0
-                        genSec += (SystemClock.elapsedRealtime() - t0) / 1000.0
-                        audioSec += pcm.size / 24000.0
-                        buffered.addAndGet(pcm.size.toLong())
-                        queue.put(Chunk(i, k == 0, pcm))
-                    }
-                }
-                queue.put(end)
-            } catch (_: InterruptedException) {
-            } catch (e: Throwable) {
-                CrashLog.note(ctx, "Vlastní hlas selhal", e)
-                cb.onStatus(null)
-                if (g == generation) cb.onError("Vlastní hlas selhal: ${e.message ?: e.javaClass.simpleName}")
-            }
-        }
-
-        player = thread(name = "hlas-prehravani") {
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                applyRate()
-                if (!paused) track.play()
-                var written = 0L
-                val pause = FloatArray(24000 / 5)
-                var lastDiag = 0L
-                while (g == generation) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastDiag > 1000) { lastDiag = now; diag() }
-                    if (paused) { Thread.sleep(100); continue }   // pauza: generuje se dal, nehraje se
-                    val c = queue.poll(250, TimeUnit.MILLISECONDS)
-                    if (c == null) continue
-                    if (c === end) {
-                        // dohrat, co je v bufferu
-                        while (g == generation && (track.playbackHeadPosition.toLong() and 0xffffffffL) < written) Thread.sleep(50)
-                        if (g == generation) cb.onDone()
-                        break
-                    }
-                    if (c.first) cb.onSentence(c.index)
-                    written += write(c.pcm!!, g)
-                    buffered.addAndGet(-c.pcm.size.toLong())
-                    written += write(pause, g)
-                }
-            } catch (_: InterruptedException) {
-            } catch (e: Throwable) {
-                CrashLog.note(ctx, "Přehrávání selhalo", e)
-                if (g == generation) cb.onError("Přehrávání selhalo: ${e.message}")
-            }
-        }
-    }
-
-    private fun diag() {
-        val speed = if (genSec > 0.5) audioSec / genSec else 0.0
-        val buf = buffered.get() / 24000.0
-        val full = buffered.get() > 24000L * 60
-        cb.onDiag(
-            when {
-                paused && full -> "Pauza · zásoba plná (%.0f s)".format(buf)
-                paused -> "Pauza · připravuji dopředu: %.0f s".format(buf)
-                speed > 0 -> "Generuje %.1f× rychleji, než čte · v zásobě %.0f s".format(speed, buf)
-                else -> "Připravuji hlas… v zásobě %.0f s".format(buf)
-            }
-        )
-    }
-
-    /** neblokujici zapis - vlakno se hned ukonci, kdyz se cteni zastavi */
-    private fun write(a: FloatArray, g: Int): Long {
-        var off = 0
-        while (off < a.size && g == generation) {
-            val n = minOf(4800, a.size - off)
-            if (paused) { Thread.sleep(50); continue }
-            val w = track.write(a, off, n, AudioTrack.WRITE_NON_BLOCKING)
-            if (w < 0) break
-            if (w == 0) Thread.sleep(10)
-            off += w
-        }
-        return off.toLong()
-    }
-
     private fun applyRate() {
         try {
             track.playbackParams = PlaybackParams().setSpeed(rate).setPitch(1f)
@@ -339,19 +522,21 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         }
     }
 
-    /** zastavi a pocka, az vlakna opravdu skonci (jinak by se pralo staré a nové čtení) */
-    private fun stopAndWait(ms: Long) {
-        generation++
+    private fun stopPlayer(ms: Long) {
+        playGen++
         paused = false
-        val p = producer; val pl = player
-        producer = null; player = null
-        pl?.interrupt(); p?.interrupt()
+        val pl = player
+        player = null
+        pl?.interrupt()
         try { track.pause(); track.flush() } catch (_: Exception) {}
         try { pl?.join(ms) } catch (_: InterruptedException) {}
-        try { p?.join(ms) } catch (_: InterruptedException) {}
     }
 
-    override fun stop() = stopAndWait(300)
+    /** zastavi prehravani; generator bezi dal jen pri priprave cele knihy */
+    override fun stop() {
+        stopPlayer(300)
+        if (!wholeBook) kick(cancel = true)
+    }
 
     override fun setRate(rate: Float, sentences: List<String>, current: Int) {
         this.rate = rate
@@ -360,7 +545,8 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
 
     override fun release() {
         // model se smi zavrit az po skonceni generovani, jinak aplikace spadne
-        stopAndWait(5000)
+        stopPlayer(2000)
+        stopGenerator(5000)
         try { track.release() } catch (_: Exception) {}
         synchronized(lock) { voice?.close(); voice = null }
     }

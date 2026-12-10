@@ -139,7 +139,15 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
             else -> "nestažený (165 MB)"
         }
         val sample = if (s.pocketSampleReady()) "vzorek nahraný" else "chybí vzorek"
+        val prepItem = when {
+            s.book == null -> "Připravit celou knihu předem (nejdřív otevři knihu)"
+            s.prepRunning -> "Zastavit přípravu knihy (${if (s.prepTotal > 0) s.prepDone * 100 / s.prepTotal else 0} %)"
+            else -> "Připravit celou knihu předem (šetří baterii při čtení)"
+        }
+        val mb = s.preparedAudioBytes() / (1024 * 1024)
         val items = arrayOf(
+            prepItem,
+            "Smazat připravené audio této knihy ($mb MB)",
             (if (!pocket) "✓ " else "") + "Hlas telefonu",
             (if (pocket) "✓ " else "") + "Vlastní hlas – $model, $sample",
             "Vybrat vzorek hlasu (10–15 s nahrávky)…",
@@ -153,7 +161,17 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         android.app.AlertDialog.Builder(this)
             .setTitle("Hlas")
             .setItems(items) { _, which ->
-                when (which) {
+                when (which - 2) {
+                    -2 -> when {
+                        s.book == null -> {}
+                        s.prepRunning -> s.stopPrepareBook()
+                        else -> askPrepare()
+                    }
+                    -1 -> android.app.AlertDialog.Builder(this)
+                        .setMessage("Smazat připravené audio této knihy ($mb MB)? Při dalším čtení se bude znovu generovat.")
+                        .setPositiveButton("Smazat") { _, _ -> s.deletePreparedAudio() }
+                        .setNegativeButton("Zrušit", null)
+                        .show()
                     0 -> s.setVoice(ReaderService.VOICE_SYSTEM)
                     1 -> when {
                         !s.pocketModelReady() -> askDownload()
@@ -194,6 +212,28 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
             .show()
     }
 
+    private fun askPrepare() {
+        val s = svc ?: return
+        if (s.voiceMode != ReaderService.VOICE_POCKET || !s.pocketReady()) {
+            Toast.makeText(this, "Nejdřív zapni vlastní hlas (Hlas → Vlastní hlas).", Toast.LENGTH_LONG).show()
+            return
+        }
+        val b = s.book ?: return
+        val chars = b.sentences.sumOf { it.length }
+        val hours = chars / 14.0 / 3600.0     // cca 14 znaku za sekundu reci
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Připravit celou knihu?")
+            .setMessage(
+                "Kniha má zhruba %.1f h poslechu (cca %d MB). Telefon ji namluví postupně dopředu – ".format(hours, (hours * 14).toInt()) +
+                        "funguje to i se zamčenou obrazovkou nebo s aplikací na pozadí.\n\n" +
+                        "Nejlíp přes noc na nabíječce. Bez nabíječky se příprava sama zastaví pod 15 % baterie.\n\n" +
+                        "Čtení pak běží z hotových souborů a skoro nebere baterii."
+            )
+            .setPositiveButton("Připravit") { _, _ -> s.startPrepareBook() }
+            .setNegativeButton("Zrušit", null)
+            .show()
+    }
+
     private fun askDownload() {
         android.app.AlertDialog.Builder(this)
             .setTitle("Stáhnout hlasový model?")
@@ -210,7 +250,10 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         val s = svc ?: return
         val b = s.book
         tvRate.text = String.format("%.1f×", s.rate)
-        val d = if (s.voiceMode == ReaderService.VOICE_POCKET) s.diag else null
+        val prep = if (s.prepRunning && s.prepTotal > 0)
+            "Příprava knihy: %d %% (%d z %d vět)".format(s.prepDone * 100 / s.prepTotal, s.prepDone, s.prepTotal) else null
+        val d = listOfNotNull(prep, if (s.voiceMode == ReaderService.VOICE_POCKET) s.diag else null)
+            .joinToString("\n").ifEmpty { null }
         tvDiag.text = d ?: ""
         tvDiag.visibility = if (d != null) View.VISIBLE else View.GONE
         findViewById<Button>(R.id.btnVoice).text =

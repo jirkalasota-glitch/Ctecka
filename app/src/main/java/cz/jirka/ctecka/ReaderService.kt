@@ -63,6 +63,13 @@ class ReaderService : Service(), Speaker.Callbacks {
         private set
     var diag: String? = null   // rychlost vlastniho hlasu
         private set
+    // priprava cele knihy predem
+    var prepRunning = false
+        private set
+    var prepDone = 0
+        private set
+    var prepTotal = 0
+        private set
 
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
@@ -128,8 +135,12 @@ class ReaderService : Service(), Speaker.Callbacks {
             override fun onError(msg: String) { if (gen == speakerGen) this@ReaderService.onError(msg) }
             override fun onStatus(msg: String?) { if (gen == speakerGen) this@ReaderService.onStatus(msg) }
             override fun onDiag(msg: String?) { if (gen == speakerGen) this@ReaderService.onDiag(msg) }
+            override fun onPrepare(done: Int, total: Int, running: Boolean) {
+                if (gen == speakerGen) this@ReaderService.onPrepare(done, total, running)
+            }
         }
         val s = if (voiceMode == VOICE_POCKET) PocketSpeaker(this, cb) else SystemSpeaker(this, cb)
+        book?.let { s.setBook(it.id) }
         speaker = s
         return s
     }
@@ -139,7 +150,9 @@ class ReaderService : Service(), Speaker.Callbacks {
         val wasPlaying = playing
         pause()
         dropPrepared()
+        stopPrepareBook()
         speaker?.release(); speaker = null
+        onPrepare(0, 0, false)
         voiceMode = mode
         prefs.edit().putString("voice", mode).apply()
         publish()
@@ -240,10 +253,60 @@ class ReaderService : Service(), Speaker.Callbacks {
         main.post { diag = msg; listener?.onState() }
     }
 
+    override fun onPrepare(done: Int, total: Int, running: Boolean) {
+        main.post {
+            val was = prepRunning
+            prepDone = done; prepTotal = total; prepRunning = running
+            if (running && !was) {
+                try { ContextCompat.startForegroundService(this, Intent(this, ReaderService::class.java)) } catch (_: Exception) {}
+                goForeground()
+                acquireWake()
+            }
+            if (!running && was) {
+                if (!playing) {
+                    releaseWake()
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+                }
+                if (total > 0 && done >= total) listener?.onError("Kniha je celá připravená – čtení už nebude zatěžovat baterii.")
+            }
+            publish()
+        }
+    }
+
+    // ---------- priprava cele knihy ----------
+    fun startPrepareBook() {
+        val b = book ?: return
+        if (voiceMode != VOICE_POCKET || !pocketReady()) {
+            listener?.onError("Příprava knihy funguje jen s vlastním hlasem – zapni ho v nabídce Hlas.")
+            return
+        }
+        currentSpeaker().prepareWholeBook(b.sentences, index, true)
+    }
+
+    fun stopPrepareBook() {
+        val b = book ?: return
+        if (prepRunning) speaker?.prepareWholeBook(b.sentences, index, false)
+    }
+
+    fun preparedAudioBytes(): Long = book?.let { AudioCache.bookSizeBytes(filesDir, it.id) } ?: 0L
+
+    fun deletePreparedAudio() {
+        val b = book ?: return
+        pause()
+        dropPrepared()
+        stopPrepareBook()
+        speaker?.release(); speaker = null
+        AudioCache.deleteBook(filesDir, b.id)
+        prepRunning = false; prepDone = 0; prepTotal = 0
+        diag = null
+        publish()
+    }
+
     // ---------- nacteni knihy ----------
     fun load(uri: Uri) {
         pause()
         dropPrepared()
+        stopPrepareBook()
         status("Načítám knihu…")
         thread {
             try {
@@ -264,6 +327,8 @@ class ReaderService : Service(), Speaker.Callbacks {
 
     private fun setBook(b: Book) {
         book = b
+        speaker?.setBook(b.id)
+        prepDone = 0; prepTotal = 0
         index = prefs.getInt("pos_" + b.id, 0).coerceIn(0, b.sentences.size - 1)
         publish()
     }
@@ -305,17 +370,17 @@ class ReaderService : Service(), Speaker.Callbacks {
         if (sp != null && sp.pause()) {
             // vlastni hlas generuje dal do zasoby; chvili drzime procesor vzhuru
             preparedAt = index
-            wake?.acquire(3 * 60 * 1000L)
+            if (!prepRunning) wake?.acquire(3 * 60 * 1000L)
         } else {
             sp?.stop()
             preparedAt = -1
-            releaseWake()
+            if (!prepRunning) releaseWake()
         }
         savePos()
         unregisterNoisy()
         abandonFocus()
         publish()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+        if (!prepRunning) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
     }
 
     fun seek(i: Int) {
@@ -343,7 +408,7 @@ class ReaderService : Service(), Speaker.Callbacks {
         if (preparedAt >= 0) speaker?.stop()
         preparedAt = -1
         diag = null
-        releaseWake()
+        if (!prepRunning) releaseWake()
     }
 
     private fun savePos() {
@@ -401,7 +466,7 @@ class ReaderService : Service(), Speaker.Callbacks {
             wake = (getSystemService(POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ctecka:cteni").apply { setReferenceCounted(false) }
         }
-        wake?.acquire(6 * 60 * 60 * 1000L)
+        wake?.acquire(24 * 60 * 60 * 1000L)
     }
 
     private fun releaseWake() {
@@ -425,6 +490,24 @@ class ReaderService : Service(), Speaker.Callbacks {
             icon, title, MediaButtonReceiver.buildMediaButtonPendingIntent(this, action)
         )
         val pct = if (b != null && b.sentences.isNotEmpty()) (index * 100 / b.sentences.size) else 0
+        if (prepRunning && !playing && b != null) {
+            val p = if (prepTotal > 0) prepDone * 100 / prepTotal else 0
+            val stop = PendingIntent.getService(
+                this, 2, Intent(this, ReaderService::class.java).setAction(ACTION_STOP_PREP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            return NotificationCompat.Builder(this, "cteni")
+                .setSmallIcon(R.drawable.ic_launcher)
+                .setContentTitle("Připravuji knihu: $p %")
+                .setContentText("${b.title} · $prepDone z $prepTotal vět")
+                .setProgress(maxOf(prepTotal, 1), prepDone, prepTotal == 0)
+                .setContentIntent(open)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Zastavit přípravu", stop)
+                .addAction(act(android.R.drawable.ic_media_play, "Číst", PlaybackStateCompat.ACTION_PLAY))
+                .build()
+        }
         return NotificationCompat.Builder(this, "cteni")
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle(b?.title ?: "Čtečka")
@@ -487,7 +570,7 @@ class ReaderService : Service(), Speaker.Callbacks {
                     .build()
             )
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-            if (playing || nm.activeNotifications.any { it.id == 1 }) {
+            if (playing || prepRunning || nm.activeNotifications.any { it.id == 1 }) {
                 try { nm.notify(1, buildNotification()) } catch (_: SecurityException) {}
             }
         }
@@ -497,13 +580,14 @@ class ReaderService : Service(), Speaker.Callbacks {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // tlacitka ze sluchatek / zamcene obrazovky muzou sluzbu nastartovat na pozadi
         goForeground()
-        MediaButtonReceiver.handleIntent(session, intent)
-        if (!playing) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+        if (intent?.action == ACTION_STOP_PREP) stopPrepareBook()
+        else MediaButtonReceiver.handleIntent(session, intent)
+        if (!playing && !prepRunning) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!playing) stopSelf()
+        if (!playing && !prepRunning) stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -521,5 +605,6 @@ class ReaderService : Service(), Speaker.Callbacks {
     companion object {
         const val VOICE_SYSTEM = "system"
         const val VOICE_POCKET = "pocket"
+        const val ACTION_STOP_PREP = "cz.jirka.ctecka.STOP_PREP"
     }
 }
