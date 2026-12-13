@@ -167,7 +167,11 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     @Volatile private var wholeBook = false
 
     // --- generator (jedno vlakno po celou dobu) ---
-    private var generator: Thread? = null
+    private val generators = ArrayList<Thread>()
+    /** vety, ktere prave nekdo generuje (pri priprave knihy bezi 2 generatory soubezne) */
+    private val inProgress = HashSet<Int>()
+    /** (cas ms, kumulativne vygenerovane sekundy) za posledni minutu - skutecna rychlost */
+    private val progressLog = ArrayDeque<Pair<Long, Double>>()
     @Volatile private var genAlive = false
     @Volatile private var genEpoch = 0          // zmena = zrusit rozdelanou vetu
     private val genSignal = Object()
@@ -261,17 +265,47 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     }
 
     private fun ensureGenerator() {
-        if (generator?.isAlive == true) { kick(false); return }
-        genAlive = true
-        generator = thread(name = "hlas-generator") { genLoop() }
+        synchronized(generators) {
+            generators.removeAll { !it.isAlive }
+            if (generators.isNotEmpty()) { kick(false); return }
+            genAlive = true
+            // 1. generator vzdy; 2. jen pri priprave cele knihy (vyuzije dalsi jadra)
+            generators += thread(name = "hlas-generator-1") { genLoop(0) }
+            generators += thread(name = "hlas-generator-2") { genLoop(1) }
+        }
     }
 
     private fun stopGenerator(ms: Long) {
         genAlive = false
         genEpoch++
         kick(false)
-        try { generator?.join(ms) } catch (_: InterruptedException) {}
-        generator = null
+        val list = synchronized(generators) { ArrayList(generators).also { generators.clear() } }
+        for (t in list) try { t.join(ms) } catch (_: InterruptedException) {}
+    }
+
+    /** skutecna rychlost generovani (sekund zvuku za sekundu) za posledni minutu */
+    private fun throughput(): Double = synchronized(progressLog) {
+        if (progressLog.size < 2) return 0.0
+        val a = progressLog.first(); val b = progressLog.last()
+        val dt = (b.first - a.first) / 1000.0
+        if (dt < 5) 0.0 else (b.second - a.second) / dt
+    }
+
+    private fun logProgress() = synchronized(progressLog) {
+        val now = SystemClock.elapsedRealtime()
+        progressLog.addLast(now to audioSec)
+        while (progressLog.size > 2 && now - progressLog.first().first > 60_000) progressLog.removeFirst()
+    }
+
+    /** odhad zbyvajiciho casu pripravy (s), nebo -1 */
+    fun prepEtaSeconds(): Long {
+        val c = cache ?: return -1
+        val sp = throughput()
+        if (sp <= 0.05) return -1
+        val s = sentences
+        var letters = 0L
+        for (i in s.indices) if (!c.has(i)) letters += s[i].length
+        return ((letters / 11.0) / sp).toLong()   // cca 11 znaku za sekundu reci
     }
 
     /** odhad, kolik sekund je pripraveno od mista prehravani */
@@ -282,33 +316,41 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
         return sec
     }
 
-    private fun genLoop() {
+    private fun genLoop(worker: Int) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             var errorsInRow = 0
             var lastProgress = 0L
             while (genAlive) {
+                // druhy generator pomaha jen pri priprave cele knihy
+                if (worker > 0 && !wholeBook) { waitSignal(2000); continue }
                 val c = ensureCache()
                 val s = sentences
                 if (c == null || s.isEmpty()) { waitSignal(1000); continue }
 
-                // dalsi chybejici veta od mista prehravani
-                var i = playIndex
-                while (i < s.size && c.has(i)) i++
-                if (i >= s.size) {
-                    if (wholeBook) {
+                // dalsi chybejici veta od mista prehravani, kterou zrovna nikdo nedela
+                val i: Int
+                synchronized(inProgress) {
+                    var k = playIndex
+                    while (k < s.size && (c.has(k) || k in inProgress)) k++
+                    if (k >= s.size && wholeBook) {
                         // od mista prehravani je hotovo - zkontrolovat i zacatek knihy
                         var j = 0
-                        while (j < s.size && c.has(j)) j++
-                        if (j < s.size) i = j
+                        while (j < s.size && (c.has(j) || j in inProgress)) j++
+                        if (j < s.size) k = j
                     }
-                    if (i >= s.size) {
-                        if (wholeBook) { wholeBook = false; cb.onPrepare(s.size, s.size, false) }
-                        waitSignal(5000); continue
-                    }
+                    if (k < s.size) inProgress += k
+                    i = k
                 }
+                if (i >= s.size) {
+                    val nobodyWorking = synchronized(inProgress) { inProgress.isEmpty() }
+                    if (wholeBook && nobodyWorking) { wholeBook = false; cb.onPrepare(s.size, s.size, false) }
+                    waitSignal(3000); continue
+                }
+                try {
                 // bez pripravy cele knihy staci ~60 s dopredu
                 if (!wholeBook && i >= playIndex && readyAhead(c) > 60) { waitSignal(1000); continue }
+                if (worker > 0 && !wholeBook) continue
                 if (wholeBook && !batteryOk()) {
                     wholeBook = false
                     cb.onPrepare(c.countDone(s.size), s.size, false)
@@ -331,12 +373,18 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
                 val withPause = pcm.copyOf(pcm.size + 24000 / 5)
                 if (epoch != genEpoch || c !== cache) continue
                 c.put(i, withPause)
-                genSec += (SystemClock.elapsedRealtime() - t0) / 1000.0
-                audioSec += pcm.size / 24000.0
+                synchronized(progressLog) {
+                    genSec += (SystemClock.elapsedRealtime() - t0) / 1000.0
+                    audioSec += pcm.size / 24000.0
+                }
+                logProgress()
                 val now = SystemClock.elapsedRealtime()
-                if (wholeBook && now - lastProgress > 3000) {
+                if (worker == 0 && wholeBook && now - lastProgress > 3000) {
                     lastProgress = now
                     cb.onPrepare(c.countDone(s.size), s.size, true)
+                }
+                } finally {
+                    synchronized(inProgress) { inProgress -= i }
                 }
             }
         } catch (_: InterruptedException) {
@@ -364,10 +412,10 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
                 val sec = a.size / 24000.0
                 // bezna rec: cca 9-16 pismen za sekundu
                 val rate = if (sec > 0.05) letters / sec else 999.0
+                // kratke vety maji za sebou prirozene ticho -> kontrolovat jen delsi
                 val err = when {
-                    letters < 4 -> 0.0
-                    rate > 19 -> rate / 19 - 1      // moc kratke = neco chybi
-                    rate < 6 -> 6 / rate - 1        // moc dlouhe = blabol / ticho
+                    letters >= 12 && rate > 19 -> rate / 19 - 1      // moc kratke = neco chybi
+                    letters >= 25 && rate < 5.5 -> 5.5 / rate - 1   // moc dlouhe = blabol
                     else -> 0.0
                 }
                 if (err < bestErr) { best = a; bestErr = err }
@@ -474,7 +522,7 @@ class PocketSpeaker(private val ctx: Context, private val cb: Speaker.Callbacks)
     }
 
     private fun diag(c: AudioCache, waiting: Boolean) {
-        val speed = if (genSec > 0.5) audioSec / genSec else 0.0
+        val speed = throughput().takeIf { it > 0 } ?: (if (genSec > 0.5) audioSec / genSec else 0.0)
         val ahead = readyAhead(c)
         val sp = if (speed > 0) " · generuje %.1f×".format(speed) else ""
         cb.onDiag(

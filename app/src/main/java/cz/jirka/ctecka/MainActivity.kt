@@ -251,7 +251,8 @@ class MainActivity : ComponentActivity(), ReaderService.Listener {
         val b = s.book
         tvRate.text = String.format("%.1f×", s.rate)
         val prep = if (s.prepRunning && s.prepTotal > 0)
-            "Příprava knihy: %d %% (%d z %d vět)".format(s.prepDone * 100 / s.prepTotal, s.prepDone, s.prepTotal) else null
+            "Příprava knihy: %d %% (%d z %d vět)".format(s.prepDone * 100 / s.prepTotal, s.prepDone, s.prepTotal) +
+                    (s.prepEtaText()?.let { " · zbývá ~$it" } ?: "") else null
         val d = listOfNotNull(prep, if (s.voiceMode == ReaderService.VOICE_POCKET) s.diag else null)
             .joinToString("\n").ifEmpty { null }
         tvDiag.text = d ?: ""

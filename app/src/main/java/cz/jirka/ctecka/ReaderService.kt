@@ -288,6 +288,14 @@ class ReaderService : Service(), Speaker.Callbacks {
         if (prepRunning) speaker?.prepareWholeBook(b.sentences, index, false)
     }
 
+    /** odhad zbyvajiciho casu pripravy knihy, napr. "2 h 10 min", nebo null */
+    fun prepEtaText(): String? {
+        val sec = (speaker as? PocketSpeaker)?.prepEtaSeconds() ?: return null
+        if (sec < 0) return null
+        val h = sec / 3600; val m = (sec % 3600) / 60
+        return if (h > 0) "$h h $m min" else "${maxOf(m, 1)} min"
+    }
+
     fun preparedAudioBytes(): Long = book?.let { AudioCache.bookSizeBytes(filesDir, it.id) } ?: 0L
 
     fun deletePreparedAudio() {
@@ -499,7 +507,7 @@ class ReaderService : Service(), Speaker.Callbacks {
             return NotificationCompat.Builder(this, "cteni")
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentTitle("Připravuji knihu: $p %")
-                .setContentText("${b.title} · $prepDone z $prepTotal vět")
+                .setContentText("${b.title} · $prepDone z $prepTotal vět" + (prepEtaText()?.let { " · zbývá ~$it" } ?: ""))
                 .setProgress(maxOf(prepTotal, 1), prepDone, prepTotal == 0)
                 .setContentIntent(open)
                 .setOnlyAlertOnce(true)
